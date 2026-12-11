@@ -13,12 +13,15 @@ import os
 import queue
 import re
 import shlex
+import shutil
+import signal
 import subprocess
 import sys
 import threading
+from datetime import datetime
 from pathlib import Path
 import tkinter as tk
-from tkinter import filedialog, messagebox, scrolledtext, ttk
+from tkinter import filedialog, messagebox, scrolledtext, simpledialog, ttk
 
 HOME = Path.home()
 KIT_ROOT = Path("/ia-local/project/ollama-local-kit")
@@ -35,6 +38,44 @@ DEFAULT_MODEL = "gemma3:gpu"
 REASONING_MODEL = "nemotron3:gpu"
 # La casilla global de precisión se propaga a todos los subprocess vía entorno.
 PRECISE_MODE = False
+
+# --- IDE -------------------------------------------------------------------
+IDE_STATE_PATH = Path(os.environ.get("OLLAMA_IDE_STATE", str(HOME / ".ollama-ide.json")))
+IDE_TOOLS_DIR = (Path(os.environ["OLLAMA_IDE_TOOLS"]).expanduser()
+                 if os.environ.get("OLLAMA_IDE_TOOLS") else None)
+IDE_MAX_EDIT_BYTES = 2_000_000
+IDE_PROVIDERS = ("local", "nvidia", "gemini", "cloud")
+IDE_PROVIDER_TITLES = {
+    "local": "Local (sin créditos)",
+    "nvidia": "NVIDIA NIM (nube)",
+    "gemini": "Google Gemini (nube)",
+    "cloud": "Ollama Cloud (nube)",
+}
+IDE_PROVIDER_KEYS = {
+    "nvidia": "NVIDIA_API_KEY",
+    "gemini": "GEMINI_API_KEY",
+    "cloud": "OLLAMA_API_KEY",
+}
+IDE_PROVIDER_KEYFILES = {
+    "nvidia": HOME / ".nvidia-api-key",
+    "gemini": HOME / ".gemini-api-key",
+    "cloud": HOME / ".ollama-cloud-key",
+}
+IDE_TEMPLATES = ("python", "node", "bash", "vacío")
+IDE_IGNORED_DIRS = frozenset({
+    ".git", ".hg", ".svn", "__pycache__", ".cache", ".mypy_cache",
+    ".pytest_cache", "node_modules", ".venv", "venv", "env", "snap",
+    ".npm", ".local/share/opencode", "site-packages",
+})
+IDE_DANGEROUS = re.compile(
+    r"(^|[;&|]\s*)(sudo|doas|rm\s+-[^\s]*[rf]|rm\s+--recursive|mkfs(\.|\s)|"
+    r"dd\s+if=|shutdown|reboot|poweroff|halt|systemctl\s+(stop|disable|mask|"
+    r"isolate)|kill(all)?\s+-9\s+1\b|git\s+push\s+--force|git\s+reset\s+--hard|"
+    r"git\s+clean\s+-[a-zA-Z]*f|chmod\s+777|truncate\s+-s\s*0|>\s*/dev/[sh]d|"
+    r"curl[^\n|]*\|\s*(ba)?sh|wget[^\n|]*\|\s*(ba)?sh|:\(\)\s*\{)",
+    re.IGNORECASE,
+)
+
 
 # Se eliminan antes de llamar a la CLI. OLLAMA_KIT_LOCAL basta para que el CLI
 # use el servidor de esta máquina aunque existan keys guardadas en ~/.ollama-*.
@@ -411,6 +452,308 @@ def bench_rows(limit: int = 15) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
+# IDE: helpers sin interfaz
+# ---------------------------------------------------------------------------
+
+def load_ide_state() -> dict:
+    """Estado del IDE. Nunca guarda claves ni credenciales."""
+    fallback = {"root": str(HOME), "recent": [], "provider": "local",
+                "model": "automático"}
+    try:
+        data = json.loads(IDE_STATE_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return fallback
+    if not isinstance(data, dict):
+        return fallback
+    root = data.get("root")
+    if not isinstance(root, str) or not Path(root).expanduser().is_dir():
+        root = str(HOME)
+    recent = [str(item) for item in data.get("recent", [])
+              if isinstance(item, str) and Path(item).is_dir()]
+    provider = data.get("provider")
+    if provider not in IDE_PROVIDERS:
+        provider = "local"
+    model = data.get("model") if isinstance(data.get("model"), str) else ""
+    return {"root": root, "recent": recent[:8], "provider": provider,
+            "model": model}
+
+
+def save_ide_state(state: dict) -> None:
+    try:
+        IDE_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "root": str(state.get("root", HOME)),
+            "recent": list(state.get("recent", []))[:8],
+            "provider": state.get("provider", "local"),
+            "model": state.get("model", ""),
+        }
+        tmp = IDE_STATE_PATH.with_suffix(IDE_STATE_PATH.suffix + ".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+                       encoding="utf-8")
+        os.replace(tmp, IDE_STATE_PATH)
+    except OSError:
+        # El estado es una comodidad: no debe impedir usar el IDE.
+        pass
+
+
+def read_text_file(path: str | Path, max_bytes: int | None = None) -> str:
+    target = Path(path)
+    limit = IDE_MAX_EDIT_BYTES if max_bytes is None else max_bytes
+    size = target.stat().st_size
+    if size > limit:
+        raise ValueError(
+            f"{target.name} ocupa {size / 1024 / 1024:.1f} MB; "
+            f"el límite del editor es {limit / 1024 / 1024:.0f} MB")
+    return target.read_text(encoding="utf-8")
+
+
+def write_text_file(path: str | Path, text: str) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    mode = None
+    if target.exists():
+        mode = target.stat().st_mode & 0o777
+    tmp = target.with_name(target.name + ".oide-tmp")
+    tmp.write_text(text, encoding="utf-8")
+    if mode is not None:
+        os.chmod(tmp, mode)
+    os.replace(tmp, target)
+
+
+def safe_slug(text: str, limit: int = 48) -> str:
+    slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", text.strip().lower()).strip("-._")
+    return (slug or "herramienta")[:limit]
+
+
+def looks_dangerous_command(command: str) -> bool:
+    return bool(IDE_DANGEROUS.search(command.strip()))
+
+
+def ide_tools_dir(root: str | Path) -> Path:
+    if IDE_TOOLS_DIR is not None:
+        return IDE_TOOLS_DIR
+    return Path(root).expanduser() / ".oide" / "tools"
+
+
+def project_kind(root: str | Path) -> str:
+    root = Path(root)
+    if not root.is_dir():
+        return "desconocido"
+    if (root / "package.json").is_file():
+        return "node"
+    if (root / "pyproject.toml").is_file() or (root / "requirements.txt").is_file():
+        return "python"
+    if any(root.glob("*.py")):
+        return "python"
+    tests = root / "tests"
+    if tests.is_dir() and any(tests.glob("*.py")):
+        return "python"
+    if (root / "main.sh").is_file() or any(root.glob("*.sh")):
+        return "bash"
+    if (root / "Makefile").is_file():
+        return "make"
+    return "desconocido"
+
+
+def project_run_command(root: str | Path) -> str:
+    """Comando de ejecución seguro y predecible para el botón Ejecutar."""
+    root = Path(root)
+    kind = project_kind(root)
+    if kind == "node":
+        package = root / "package.json"
+        try:
+            scripts = json.loads(package.read_text(encoding="utf-8")).get("scripts", {})
+        except (OSError, json.JSONDecodeError, AttributeError):
+            scripts = {}
+        if isinstance(scripts, dict) and scripts.get("start"):
+            return "npm start"
+        if (root / "index.js").is_file():
+            return "node index.js"
+        return "npm test"
+    if kind == "python":
+        if (root / "main.py").is_file():
+            return "python3 main.py"
+        if (root / "tests").is_dir() or any(root.glob("test_*.py")):
+            return "python3 -m unittest discover -v"
+        return "python3 -m compileall -q ."
+    if kind == "bash":
+        if (root / "main.sh").is_file():
+            return "bash main.sh"
+        first = next(iter(sorted(root.glob("*.sh"))), None)
+        return f"bash {shlex.quote(first.name)}" if first else "pwd"
+    if kind == "make":
+        return "make"
+    return "pwd"
+
+
+def provider_env(provider: str) -> dict:
+    """Entorno para una consulta. Solo la nube lleva claves y exige key local."""
+    provider = provider if provider in IDE_PROVIDERS else "local"
+    if provider == "local":
+        return local_env()
+    keyfile = IDE_PROVIDER_KEYFILES[provider]
+    try:
+        key = keyfile.read_text(encoding="utf-8").strip()
+    except OSError:
+        key = ""
+    if not key:
+        raise RuntimeError(
+            f"Falta {keyfile} con la clave de {IDE_PROVIDER_TITLES[provider]}. "
+            "Créalo con chmod 600 o usa el proveedor local.")
+    env = os.environ.copy()
+    for name in CLEAR_ENV:
+        env.pop(name, None)
+    env.pop("OLLAMA_KIT_LOCAL", None)
+    env.setdefault("OLLAMA_KIT_TASK_MODE", "1")
+    if PRECISE_MODE:
+        env["OLLAMA_KIT_PRECISE"] = "1"
+    if provider == "cloud":
+        env["OLLAMA_KIT_PROVIDER"] = "ollama"
+        env["OLLAMA_HOST"] = "https://ollama.com"
+        env["OLLAMA_API_KEY"] = key
+    else:
+        env["OLLAMA_KIT_PROVIDER"] = provider
+        env[IDE_PROVIDER_KEYS[provider]] = key
+    return env
+
+
+def build_ide_ai_argv(provider: str, model: str, prompt: str,
+                      system: str = "") -> list[str]:
+    args = ["chat", "--no-stream"]
+    if model and model != "automático":
+        args += ["-m", model]
+    if system:
+        args += ["--system", system]
+    args.append(prompt)
+    return build_cli_argv(*args)
+
+
+def run_process_env(argv: list[str] | None = None, command: str | None = None,
+                    env: dict | None = None, cwd: str | Path | None = None,
+                    timeout: int = 300) -> str:
+    """Como run_process_text, pero con entorno y directorio explícitos."""
+    if argv is None and command is None:
+        raise ValueError("Falta argv o command")
+    kwargs = {
+        "capture_output": True,
+        "text": True,
+        "timeout": timeout,
+        "env": env if env is not None else local_env(),
+        "cwd": str(cwd or HOME),
+    }
+    target: list[str] | str
+    if command is not None:
+        target = command
+        kwargs.update(shell=True, executable="/bin/bash")
+    else:
+        target = argv or []
+    try:
+        proc = subprocess.run(target, **kwargs)
+    except subprocess.TimeoutExpired as exc:
+        stdout = exc.stdout or ""
+        stderr = exc.stderr or ""
+        if isinstance(stdout, bytes):
+            stdout = stdout.decode("utf-8", "replace")
+        if isinstance(stderr, bytes):
+            stderr = stderr.decode("utf-8", "replace")
+        fake = subprocess.CompletedProcess(target, 124, stdout, stderr)
+        return format_process(fake, timeout)
+    return format_process(proc, timeout)
+
+
+def strip_code_fence(text: str) -> str:
+    """Extrae el primer bloque ```...``` si el modelo lo añadió."""
+    match = re.search(r"```(?:python|py)?\s*\n(.*?)```", text, re.DOTALL)
+    return (match.group(1) if match else text).strip() + "\n"
+
+
+def extract_ai_answer(text: str) -> str:
+    """Quita la cabecera RAZONAMIENTO y deja la respuesta final de la CLI."""
+    marker = "\nRESPUESTA:"
+    if marker in text:
+        text = text.split(marker, 1)[1]
+    elif text.lstrip().startswith("RESPUESTA:"):
+        text = text.lstrip().split("RESPUESTA:", 1)[1]
+    return text.strip() + "\n"
+
+
+def create_project_files(dest: str | Path, kind: str) -> list[str]:
+    """Crea un proyecto mínimo sin sobrescribir archivos existentes."""
+    dest = Path(dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    kind = "vacío" if kind in ("vacio", "empty", "") else kind
+    files: dict[str, str] = {
+        "README.md": f"# {dest.name}\n\nProyecto creado con el IDE de ollama-local-kit.\n",
+    }
+    if kind == "python":
+        files["main.py"] = (
+            '#!/usr/bin/env python3\n'
+            '"""Punto de entrada del proyecto."""\n\n\n'
+            'def main() -> None:\n'
+            '    print("Hola desde ' + dest.name + '")\n\n\n'
+            'if __name__ == "__main__":\n'
+            '    main()\n'
+        )
+        files["requirements.txt"] = ""
+        files[".gitignore"] = "__pycache__/\n*.pyc\n.venv/\n"
+    elif kind == "node":
+        files["package.json"] = json.dumps({
+            "name": safe_slug(dest.name),
+            "version": "0.1.0",
+            "private": True,
+            "scripts": {"start": "node index.js"},
+        }, ensure_ascii=False, indent=2) + "\n"
+        files["index.js"] = (
+            'console.log("Hola desde ' + dest.name + '");\n')
+        files[".gitignore"] = "node_modules/\n"
+    elif kind == "bash":
+        files["main.sh"] = '#!/usr/bin/env bash\nset -euo pipefail\necho "Hola desde ' + dest.name + '"\n'
+        files[".gitignore"] = "*.log\n"
+    written = []
+    for name, content in files.items():
+        path = dest / name
+        if path.exists():
+            continue
+        write_text_file(path, content)
+        if name.endswith(".sh"):
+            os.chmod(path, 0o755)
+        written.append(name)
+    return written
+
+
+def load_tool_manifest(tools_dir: str | Path) -> list[dict]:
+    path = Path(tools_dir) / "manifest.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    items = data.get("tools", []) if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        return []
+    clean = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        file = item.get("file")
+        if not isinstance(file, str):
+            continue
+        clean.append({
+            "name": str(item.get("name") or Path(file).stem),
+            "description": str(item.get("description") or ""),
+            "file": file,
+            "created": str(item.get("created") or ""),
+            "model": str(item.get("model") or ""),
+        })
+    return clean
+
+
+def save_tool_manifest(tools_dir: str | Path, items: list[dict]) -> None:
+    path = Path(tools_dir) / "manifest.json"
+    write_text_file(path, json.dumps({"tools": items}, ensure_ascii=False,
+                                     indent=2) + "\n")
+
+
+# ---------------------------------------------------------------------------
 # Widgets reutilizables
 # ---------------------------------------------------------------------------
 
@@ -472,6 +815,232 @@ def make_tree(parent: tk.Widget, columns: list[tuple[str, str, int]],
     scroll.pack(side="right", fill="y")
     tree.tag_configure("odd", background="#151d23")
     return frame, tree
+
+
+class CodeEditor(ttk.Frame):
+    """Editor de texto con números de línea, deshacer y búsqueda."""
+
+    def __init__(self, parent: tk.Widget, path: Path, on_dirty=None):
+        super().__init__(parent)
+        self.path = Path(path)
+        self.on_dirty = on_dirty
+        self.dirty = False
+        self._loading = False
+        self._ignore_modified = False
+        self._redraw_pending = False
+
+        self.lines = tk.Canvas(self, width=48, bg="#0b0f13", highlightthickness=0)
+        self.lines.pack(side="left", fill="y")
+        self.text = tk.Text(
+            self, wrap="none", undo=True, maxundo=-1, autoseparators=True,
+            font=("DejaVu Sans Mono", 10), bg="#0e1317", fg="#dfe7ec",
+            insertbackground="#dfe7ec", selectbackground="#2b6f5e",
+            relief="flat", padx=8, pady=6, tabs=("4c",),
+        )
+        scroll = ttk.Scrollbar(self, orient="vertical", command=self.text.yview)
+        self.text.configure(yscrollcommand=lambda first, last: self._on_yscroll(
+            first, last, scroll))
+        self.text.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        self.text.tag_configure("find", background="#7a5c1f", foreground="#ffffff")
+        self.text.bind("<<Modified>>", self._on_modified)
+        self.text.bind("<KeyRelease>", lambda _event: self._schedule_redraw())
+        self.text.bind("<ButtonRelease-1>", lambda _event: self._schedule_redraw())
+        self.text.bind("<Configure>", lambda _event: self._schedule_redraw())
+        self.text.bind("<Tab>", self._insert_tab)
+
+    def _insert_tab(self, _event=None):
+        self.text.insert("insert", "    ")
+        return "break"
+
+    def _on_yscroll(self, first, last, scrollbar) -> None:
+        scrollbar.set(first, last)
+        self._schedule_redraw()
+
+    def _schedule_redraw(self) -> None:
+        if self._redraw_pending:
+            return
+        self._redraw_pending = True
+        self.after(20, self._redraw)
+
+    def _redraw(self) -> None:
+        self._redraw_pending = False
+        self.lines.delete("all")
+        index = self.text.index("@0,0")
+        font = ("DejaVu Sans Mono", 9)
+        while True:
+            info = self.text.dlineinfo(index)
+            if info is None:
+                break
+            y = info[1]
+            self.lines.create_text(42, y, anchor="ne",
+                                   text=index.split(".")[0], fill="#5f7480",
+                                   font=font)
+            index = self.text.index(f"{index}+1line")
+            if self.text.compare(index, ">=", "end-1c"):
+                break
+
+    def _on_modified(self, _event=None) -> None:
+        if self._loading or self._ignore_modified:
+            self.text.edit_modified(False)
+            return
+        if self.text.edit_modified():
+            if not self.dirty:
+                self.dirty = True
+                if self.on_dirty:
+                    self.on_dirty(self)
+            self.text.edit_modified(False)
+
+    def set_content(self, content: str) -> None:
+        self._loading = True
+        self.text.configure(state="normal")
+        self.text.delete("1.0", "end")
+        self.text.insert("1.0", content)
+        self.text.edit_reset()
+        self.text.edit_modified(False)
+        self._loading = False
+        self.dirty = False
+        self._schedule_redraw()
+
+    def get_content(self) -> str:
+        return self.text.get("1.0", "end-1c")
+
+    def selection(self) -> str:
+        try:
+            return self.text.get("sel.first", "sel.last")
+        except tk.TclError:
+            return ""
+
+    def insert_text(self, content: str) -> None:
+        self.text.insert("insert", content)
+        self.text.see("insert")
+        self.text.focus_set()
+
+    def replace_selection(self, content: str) -> bool:
+        try:
+            self.text.delete("sel.first", "sel.last")
+        except tk.TclError:
+            return False
+        self.text.insert("insert", content)
+        return True
+
+    def find(self, needle: str) -> bool:
+        self.text.tag_remove("find", "1.0", "end")
+        if not needle:
+            return False
+        start = self.text.index("insert")
+        found = self.text.search(needle, start, nocase=True, stopindex="end")
+        if not found:
+            found = self.text.search(needle, "1.0", nocase=True, stopindex="end")
+        if not found:
+            return False
+        end = f"{found}+{len(needle)}c"
+        self.text.tag_add("find", found, end)
+        self.text.mark_set("insert", end)
+        self.text.see(found)
+        self.text.focus_set()
+        return True
+
+    def mark_saved(self) -> None:
+        self.dirty = False
+        # Un <<Modified>> pendiente del último tecleo no debe volver a marcar
+        # el archivo como modificado justo después de guardarlo.
+        self._ignore_modified = True
+        self.text.edit_modified(False)
+        self.after_idle(lambda: setattr(self, "_ignore_modified", False))
+        if self.on_dirty:
+            self.on_dirty(self)
+
+
+class TerminalPanel(ttk.Frame):
+    """Terminal integrada con salida en vivo y botón de parada."""
+
+    def __init__(self, parent: tk.Widget):
+        super().__init__(parent)
+        self.text = scrolledtext.ScrolledText(
+            self, wrap="word", height=8, font=("DejaVu Sans Mono", 9),
+            bg="#0b0f13", fg="#dfe7ec", insertbackground="#dfe7ec",
+            relief="flat", padx=6, pady=4, state="disabled",
+        )
+        self.text.pack(fill="both", expand=True)
+        self.text.tag_configure("cmd", foreground="#7fd1b9",
+                                font=("DejaVu Sans Mono", 9, "bold"))
+        self.text.tag_configure("err", foreground="#ff9b8f")
+        self.queue: queue.Queue = queue.Queue()
+        self.proc: subprocess.Popen | None = None
+        self._running = False
+
+    def append(self, text: str, tag: str | None = None) -> None:
+        self.text.configure(state="normal")
+        self.text.insert("end", text, tag)
+        # Limita el crecimiento del widget en sesiones largas.
+        if int(self.text.index("end-1c").split(".")[0]) > 6000:
+            self.text.delete("1.0", "2000.0")
+        self.text.see("end")
+        self.text.configure(state="disabled")
+
+    def run(self, command: str, cwd: str | Path, env: dict | None = None) -> bool:
+        if self._running:
+            messagebox.showinfo("Terminal", "Ya hay un comando en ejecución.",
+                                parent=self.winfo_toplevel())
+            return False
+        self.append(f"\n$ {command}\n", "cmd")
+        try:
+            proc = subprocess.Popen(
+                command, shell=True, executable="/bin/bash",
+                cwd=str(cwd), env=env if env is not None else local_env(),
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, bufsize=1, start_new_session=True,
+            )
+        except OSError as exc:
+            self.append(f"ERROR: {exc}\n", "err")
+            return False
+        self.proc = proc
+        self._running = True
+        threading.Thread(target=self._reader, args=(proc,), daemon=True).start()
+        self.after(80, self._poll)
+        return True
+
+    def _reader(self, proc: subprocess.Popen) -> None:
+        try:
+            if proc.stdout is not None:
+                for line in proc.stdout:
+                    self.queue.put(line)
+        finally:
+            self.queue.put(("__OIDE_END__", proc.wait()))
+
+    def _poll(self) -> None:
+        while True:
+            try:
+                item = self.queue.get_nowait()
+            except queue.Empty:
+                break
+            if isinstance(item, tuple) and item[0] == "__OIDE_END__":
+                self._running = False
+                self.proc = None
+                code = item[1]
+                self.append(f"[proceso terminado · código {code}]\n",
+                            "err" if code else None)
+                continue
+            self.append(str(item))
+        if self._running:
+            self.after(80, self._poll)
+
+    def stop(self) -> None:
+        proc = self.proc
+        if not proc or proc.poll() is not None:
+            self.append("[no hay proceso en ejecución]\n", "err")
+            return
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            self.append("[enviado SIGTERM al grupo]\n", "cmd")
+        except OSError as exc:
+            self.append(f"[no se pudo detener: {exc}]\n", "err")
+
+    def clear(self) -> None:
+        self.text.configure(state="normal")
+        self.text.delete("1.0", "end")
+        self.text.configure(state="disabled")
 
 
 # ---------------------------------------------------------------------------
@@ -1513,6 +2082,925 @@ class AgenteTab(BaseTab):
         )
 
 
+class IdeTab(BaseTab):
+    """IDE ligero: archivos, editor, terminal, IA local/nube y forja de herramientas."""
+
+    def __init__(self, app):
+        super().__init__(app, "IDE")
+        state = load_ide_state()
+        self.root_path = Path(state["root"]).expanduser().resolve()
+        self.recent = [p for p in state["recent"] if Path(p).is_dir()]
+        self.last_ai = ""
+        self._forge_desc = ""
+        self._editors: dict[str, CodeEditor] = {}
+        self._loaded_dirs: set[str] = set()
+        self._tool_files: dict[str, str] = {}
+        self._local_models = [DEFAULT_MODEL, REASONING_MODEL]
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(1, weight=1)
+        self._build_top(state)
+        self._build_main()
+        self.refresh_tree()
+        self.refresh_tools()
+        self._provider_changed()
+        self.app.bind_all("<Control-s>", self._hotkey_save, add="+")
+
+    # -- construcción -------------------------------------------------------
+    def _build_top(self, state: dict) -> None:
+        top = ttk.Frame(self)
+        top.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        top.columnconfigure(1, weight=1)
+        ttk.Label(top, text="Proyecto:").grid(row=0, column=0, sticky="w")
+        self.root_var = tk.StringVar(value=str(self.root_path))
+        entry = ttk.Entry(top, textvariable=self.root_var)
+        entry.grid(row=0, column=1, sticky="ew", padx=4)
+        entry.bind("<Return>", lambda _event: self.set_root(self.root_var.get()))
+        ttk.Button(top, text="Abrir", command=self.choose_root).grid(
+            row=0, column=2, padx=2)
+        ttk.Button(top, text="Nuevo", command=self.new_project).grid(
+            row=0, column=3, padx=2)
+        ttk.Button(top, text="Refrescar", command=self.refresh_tree).grid(
+            row=0, column=4, padx=2)
+        self.kind_var = tk.StringVar(value=project_kind(self.root_path))
+        ttk.Label(top, textvariable=self.kind_var, foreground="#7fd1b9").grid(
+            row=0, column=5, padx=(8, 0))
+        self.recent_var = tk.StringVar()
+        self.recent_combo = ttk.Combobox(
+            top, textvariable=self.recent_var, values=self.recent,
+            state="readonly", width=30)
+        self.recent_combo.grid(row=0, column=6, padx=(8, 0))
+        self.recent_combo.bind("<<ComboboxSelected>>", self._open_recent)
+        ttk.Label(top, text="recientes", foreground="#7f8c96").grid(
+            row=0, column=7, padx=(4, 0))
+
+    def _build_main(self) -> None:
+        main = ttk.PanedWindow(self, orient="horizontal")
+        main.grid(row=1, column=0, sticky="nsew")
+        left, center, right = ttk.Frame(main), ttk.Frame(main), ttk.Frame(main)
+        main.add(left, weight=1)
+        main.add(center, weight=3)
+        main.add(right, weight=2)
+        self._build_explorer(left)
+        self._build_editor(center)
+        self._build_right(right)
+
+    def _build_explorer(self, parent: tk.Widget) -> None:
+        box = ttk.LabelFrame(parent, text="Archivos", padding=4)
+        box.pack(fill="both", expand=True)
+        bar = ttk.Frame(box)
+        bar.pack(fill="x", pady=(0, 3))
+        ttk.Button(bar, text="Abrir", command=self.open_selected).pack(side="left")
+        ttk.Button(bar, text="Refrescar", command=self.refresh_tree).pack(side="right")
+        bar2 = ttk.Frame(box)
+        bar2.pack(fill="x", pady=(0, 4))
+        ttk.Button(bar2, text="+ Archivo", command=self.new_file).pack(side="left")
+        ttk.Button(bar2, text="+ Carpeta", command=self.new_folder).pack(
+            side="left", padx=(2, 0))
+        ttk.Button(bar2, text="Borrar", command=self.delete_selected).pack(side="right")
+        self.tree = ttk.Treeview(box, show="tree", selectmode="browse")
+        scroll = ttk.Scrollbar(box, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scroll.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        self.tree.tag_configure("dir", foreground="#7fd1b9")
+        self.tree.bind("<Double-1>", self._tree_double)
+        self.tree.bind("<<TreeviewOpen>>", self._tree_open)
+
+    def _build_editor(self, parent: tk.Widget) -> None:
+        paned = ttk.PanedWindow(parent, orient="vertical")
+        paned.pack(fill="both", expand=True)
+        top = ttk.Frame(paned)
+        paned.add(top, weight=3)
+        bar = ttk.Frame(top)
+        bar.pack(fill="x", pady=(0, 4))
+        for text, command in (
+            ("Guardar", self.save_current),
+            ("Guardar todo", self.save_all),
+            ("Deshacer", self.undo),
+            ("Rehacer", self.redo),
+            ("Buscar", self.find),
+            ("Cerrar", self.close_current),
+        ):
+            ttk.Button(bar, text=text, command=command).pack(
+                side="left", padx=(0, 2))
+        self.editor_nb = ttk.Notebook(top)
+        self.editor_nb.pack(fill="both", expand=True)
+
+        term = ttk.LabelFrame(paned, text="Terminal y ejecución", padding=4)
+        paned.add(term, weight=2)
+        tbar = ttk.Frame(term)
+        tbar.pack(fill="x", pady=(0, 4))
+        self.cmd_var = tk.StringVar(value=project_run_command(self.root_path))
+        command_entry = ttk.Entry(tbar, textvariable=self.cmd_var)
+        command_entry.pack(side="left", fill="x", expand=True)
+        command_entry.bind("<Return>", lambda _event: self.run_terminal())
+        ttk.Button(tbar, text="Ejecutar", command=self.run_terminal).pack(
+            side="left", padx=(4, 0))
+        ttk.Button(tbar, text="Proyecto", command=self.run_project).pack(
+            side="left", padx=(2, 0))
+        ttk.Button(tbar, text="Detener", command=self.stop_terminal).pack(
+            side="left", padx=(2, 0))
+        ttk.Button(tbar, text="Limpiar", command=lambda: self.terminal.clear()).pack(
+            side="left", padx=(2, 0))
+        self.terminal = TerminalPanel(term)
+        self.terminal.pack(fill="both", expand=True)
+
+    def _build_right(self, parent: tk.Widget) -> None:
+        paned = ttk.PanedWindow(parent, orient="vertical")
+        paned.pack(fill="both", expand=True)
+        ai = ttk.LabelFrame(paned, text="IA local + nube", padding=4)
+        paned.add(ai, weight=3)
+        ai.columnconfigure(1, weight=1)
+        ai.rowconfigure(6, weight=1)
+
+        ttk.Label(ai, text="Proveedor:").grid(row=0, column=0, sticky="w")
+        state = load_ide_state()
+        self.provider_var = tk.StringVar(value=state["provider"])
+        self.provider_combo = ttk.Combobox(
+            ai, textvariable=self.provider_var, values=list(IDE_PROVIDERS),
+            state="readonly", width=9)
+        self.provider_combo.grid(row=0, column=1, sticky="w", padx=4)
+        self.provider_combo.bind("<<ComboboxSelected>>", self._provider_changed)
+        self.provider_title_var = tk.StringVar()
+        ttk.Label(ai, textvariable=self.provider_title_var,
+                  foreground="#9fb0bb").grid(row=0, column=2, sticky="w")
+
+        ttk.Label(ai, text="Modelo:").grid(row=1, column=0, sticky="w")
+        self.ai_model_var = tk.StringVar(value=state.get("model") or "automático")
+        self.ai_model_combo = ttk.Combobox(
+            ai, textvariable=self.ai_model_var, values=["automático"],
+            width=26)
+        self.ai_model_combo.grid(row=1, column=1, columnspan=2, sticky="ew",
+                                 padx=4, pady=(2, 0))
+        self.cloud_warn = tk.StringVar()
+        ttk.Label(ai, textvariable=self.cloud_warn, foreground="#d9b26a",
+                  wraplength=390).grid(row=2, column=0, columnspan=3,
+                                       sticky="w", pady=(3, 3))
+
+        self.ai_prompt = scrolledtext.ScrolledText(
+            ai, height=4, wrap="word", font=("DejaVu Sans Mono", 9),
+            bg="#0e1317", fg="#dfe7ec", insertbackground="#dfe7ec",
+            relief="flat", padx=6, pady=4,
+        )
+        self.ai_prompt.grid(row=3, column=0, columnspan=3, sticky="ew")
+
+        buttons = ttk.Frame(ai)
+        buttons.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(3, 0))
+        for text, command in (
+            ("Preguntar", lambda: self.ask("ask")),
+            ("Explicar", lambda: self.ask("explain")),
+            ("Corregir", lambda: self.ask("fix")),
+            ("Tests", lambda: self.ask("tests")),
+        ):
+            ttk.Button(buttons, text=text, command=command).pack(
+                side="left", padx=(0, 2))
+        actions = ttk.Frame(ai)
+        actions.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(3, 3))
+        ttk.Button(actions, text="Insertar en el editor",
+                   command=self.insert_ai).pack(side="left")
+        ttk.Button(actions, text="Reemplazar selección",
+                   command=lambda: self.insert_ai(replace=True)).pack(
+            side="left", padx=(2, 0))
+        ttk.Button(actions, text="Limpiar",
+                   command=self.clear_ai).pack(side="right")
+        self.ai_output = OutputView(ai, height=11)
+        self.ai_output.frame.grid(row=6, column=0, columnspan=3, sticky="nsew")
+        ai.rowconfigure(6, weight=1)
+
+        forge = ttk.LabelFrame(paned, text="Forja de herramientas", padding=4)
+        paned.add(forge, weight=2)
+        forge.columnconfigure(0, weight=1)
+        forge.rowconfigure(3, weight=1)
+        form = ttk.Frame(forge)
+        form.grid(row=0, column=0, sticky="ew")
+        form.columnconfigure(0, weight=1)
+        self.tool_desc_var = tk.StringVar()
+        ttk.Entry(form, textvariable=self.tool_desc_var).grid(
+            row=0, column=0, sticky="ew")
+        ttk.Button(form, text="Forjar con IA", command=self.forge_tool).grid(
+            row=0, column=1, padx=(4, 0))
+        self.tool_status = tk.StringVar(
+            value="La IA propone código; nada se guarda ni ejecuta sin confirmar.")
+        ttk.Label(forge, textvariable=self.tool_status, foreground="#7f8c96",
+                  wraplength=390).grid(row=1, column=0, sticky="w", pady=(2, 0))
+        tools_bar = ttk.Frame(forge)
+        tools_bar.grid(row=2, column=0, sticky="ew", pady=(3, 3))
+        ttk.Button(tools_bar, text="Ver", command=self.view_tool).pack(side="left")
+        ttk.Button(tools_bar, text="Ejecutar", command=self.run_tool).pack(
+            side="left", padx=(2, 0))
+        ttk.Button(tools_bar, text="Refrescar", command=self.refresh_tools).pack(
+            side="right")
+        frame, self.tools_tree = make_tree(forge, [
+            ("name", "HERRAMIENTA", 130), ("desc", "DESCRIPCIÓN", 220),
+        ], height=5)
+        frame.grid(row=3, column=0, sticky="nsew")
+
+    # -- estado y raíz ------------------------------------------------------
+    def _save_state(self) -> None:
+        save_ide_state({
+            "root": str(self.root_path),
+            "recent": self.recent,
+            "provider": self.provider_var.get(),
+            "model": self.ai_model_var.get(),
+        })
+
+    def _inside(self, path: str | Path) -> bool:
+        try:
+            Path(path).resolve().relative_to(self.root_path.resolve())
+            return True
+        except ValueError:
+            return False
+
+    def choose_root(self) -> None:
+        path = filedialog.askdirectory(initialdir=str(self.root_path),
+                                       parent=self.app, title="Carpeta del proyecto")
+        if path:
+            self.set_root(path)
+
+    def set_root(self, path: str | Path) -> None:
+        target = Path(path).expanduser()
+        if not target.is_dir():
+            messagebox.showerror("Proyecto", f"No existe la carpeta:\n{target}",
+                                 parent=self.app)
+            return
+        self.root_path = target.resolve()
+        self.root_var.set(str(self.root_path))
+        self.kind_var.set(project_kind(self.root_path))
+        self.cmd_var.set(project_run_command(self.root_path))
+        self.recent = [str(self.root_path)] + [
+            item for item in self.recent if Path(item) != self.root_path][:7]
+        self.recent_combo.configure(values=self.recent)
+        self.refresh_tree()
+        self.refresh_tools()
+        self._save_state()
+        self.app.status_var.set(f"IDE · {self.root_path}")
+
+    def _open_recent(self, _event=None) -> None:
+        value = self.recent_var.get()
+        if value and Path(value).is_dir():
+            self.set_root(value)
+
+    # -- explorador ---------------------------------------------------------
+    def refresh_tree(self) -> None:
+        self.tree.delete(*self.tree.get_children())
+        self._loaded_dirs.clear()
+        root_iid = str(self.root_path)
+        self.tree.insert("", "end", iid=root_iid,
+                         text=self.root_path.name or str(self.root_path),
+                         open=True, tags=("dir",))
+        self._fill_node(root_iid, self.root_path)
+
+    def _fill_node(self, node: str, path: Path) -> None:
+        if node in self._loaded_dirs:
+            return
+        try:
+            entries = sorted(path.iterdir(),
+                             key=lambda item: (item.is_file(), item.name.lower()))
+        except OSError:
+            return
+        self._loaded_dirs.add(node)
+        for entry in entries:
+            if entry.name in IDE_IGNORED_DIRS:
+                continue
+            if entry.name.startswith(".") and entry.name not in (
+                    ".oide", ".gitignore", ".env.example"):
+                continue
+            iid = str(entry)
+            if self.tree.exists(iid):
+                continue
+            is_dir = entry.is_dir()
+            self.tree.insert(node, "end", iid=iid, text=entry.name,
+                             tags=("dir",) if is_dir else ())
+            if is_dir:
+                self.tree.insert(iid, "end", iid=iid + "::__oide__", text="…")
+
+    def _tree_open(self, _event=None) -> None:
+        node = self.tree.focus()
+        if not node or node.endswith("::__oide__"):
+            return
+        for child in self.tree.get_children(node):
+            if child.endswith("::__oide__"):
+                self.tree.delete(child)
+        path = Path(node)
+        if path.is_dir():
+            self._fill_node(node, path)
+
+    def _tree_double(self, _event=None) -> None:
+        selected = self._selected_path()
+        if selected is None:
+            return
+        if selected.is_dir():
+            node = str(selected)
+            is_open = bool(self.tree.item(node, "open"))
+            self.tree.item(node, open=not is_open)
+            if not is_open:
+                for child in self.tree.get_children(node):
+                    if child.endswith("::__oide__"):
+                        self.tree.delete(child)
+                self._fill_node(node, selected)
+        else:
+            self.open_file(selected)
+
+    def _selected_path(self) -> Path | None:
+        selection = self.tree.selection()
+        if not selection:
+            return None
+        value = selection[0]
+        if value.endswith("::__oide__"):
+            return None
+        return Path(value)
+
+    def open_selected(self) -> None:
+        selected = self._selected_path()
+        if selected is None:
+            messagebox.showinfo("Archivos", "Selecciona un archivo o carpeta.",
+                                parent=self.app)
+            return
+        if selected.is_dir():
+            node = str(selected)
+            self.tree.item(node, open=True)
+            for child in self.tree.get_children(node):
+                if child.endswith("::__oide__"):
+                    self.tree.delete(child)
+            self._fill_node(node, selected)
+        else:
+            self.open_file(selected)
+
+    def new_file(self) -> None:
+        base = self._selected_path()
+        if base is None:
+            base = self.root_path
+        if base.is_file():
+            base = base.parent
+        name = simpledialog.askstring(
+            "Nuevo archivo", "Nombre (puede incluir subcarpetas):",
+            parent=self.app)
+        if not name:
+            return
+        target = (base / name).expanduser()
+        if not self._inside(target) and not messagebox.askyesno(
+                "Fuera de la raíz",
+                f"El archivo quedará fuera del proyecto:\n{target}\n\n¿Crear?",
+                parent=self.app):
+            return
+        if target.exists():
+            messagebox.showinfo("Nuevo archivo", "Ya existe.", parent=self.app)
+            return
+        try:
+            write_text_file(target, "")
+        except OSError as exc:
+            messagebox.showerror("Nuevo archivo", str(exc), parent=self.app)
+            return
+        self.refresh_tree()
+        self.open_file(target)
+
+    def new_folder(self) -> None:
+        base = self._selected_path()
+        if base is None:
+            base = self.root_path
+        if base.is_file():
+            base = base.parent
+        name = simpledialog.askstring("Nueva carpeta", "Nombre:",
+                                      parent=self.app)
+        if not name:
+            return
+        target = (base / name).expanduser()
+        if not self._inside(target) and not messagebox.askyesno(
+                "Fuera de la raíz",
+                f"La carpeta quedará fuera del proyecto:\n{target}\n\n¿Crear?",
+                parent=self.app):
+            return
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            messagebox.showerror("Nueva carpeta", str(exc), parent=self.app)
+            return
+        self.refresh_tree()
+
+    def delete_selected(self) -> None:
+        target = self._selected_path()
+        if target is None:
+            messagebox.showinfo("Borrar", "Selecciona un archivo o carpeta.",
+                                parent=self.app)
+            return
+        if target == self.root_path or not self._inside(target):
+            messagebox.showerror("Borrar", "No se puede borrar la raíz ni algo "
+                                 "fuera del proyecto.", parent=self.app)
+            return
+        dirty = [editor for key, editor in self._editors.items()
+                 if editor.dirty and (Path(key) == target
+                                      or target in Path(key).parents)]
+        extra = "\nHay cambios sin guardar en esa ruta." if dirty else ""
+        if not messagebox.askyesno(
+                "Borrar definitivamente",
+                f"¿Borrar {target}?{extra}\n\nEsta acción no se puede deshacer.",
+                parent=self.app):
+            return
+        for key, editor in list(self._editors.items()):
+            if Path(key) == target or target in Path(key).parents:
+                self._close_editor(editor, force=True)
+        try:
+            if target.is_dir():
+                shutil.rmtree(target)
+            else:
+                target.unlink()
+        except OSError as exc:
+            messagebox.showerror("Borrar", str(exc), parent=self.app)
+            return
+        self.refresh_tree()
+        self.app.status_var.set(f"IDE · borrado {target.name}")
+
+    # -- editor -------------------------------------------------------------
+    def open_file(self, path: str | Path) -> None:
+        target = Path(path).expanduser().resolve()
+        if not target.is_file():
+            return
+        key = str(target)
+        if key in self._editors:
+            self.editor_nb.select(self._editors[key])
+            return
+        try:
+            content = read_text_file(target)
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            messagebox.showerror("Abrir archivo", str(exc), parent=self.app)
+            return
+        editor = CodeEditor(self.editor_nb, target,
+                            on_dirty=self._sync_tab_title)
+        editor.set_content(content)
+        self._editors[key] = editor
+        self.editor_nb.add(editor, text=target.name)
+        self.editor_nb.select(editor)
+        self.app.status_var.set(f"IDE · {target.name}")
+
+    def current_editor(self) -> CodeEditor | None:
+        try:
+            selected = self.editor_nb.select()
+        except tk.TclError:
+            return None
+        if not selected:
+            return None
+        widget = self.editor_nb.nametowidget(selected)
+        return widget if isinstance(widget, CodeEditor) else None
+
+    def _sync_tab_title(self, editor: CodeEditor) -> None:
+        try:
+            index = self.editor_nb.index(editor)
+        except tk.TclError:
+            return
+        self.editor_nb.tab(index, text=editor.path.name
+                           + (" *" if editor.dirty else ""))
+
+    def save_current(self) -> None:
+        editor = self.current_editor()
+        if editor is None:
+            messagebox.showinfo("Editor", "No hay ningún archivo abierto.",
+                                parent=self.app)
+            return
+        self._save_editor(editor)
+
+    def _save_editor(self, editor: CodeEditor) -> bool:
+        if not self._inside(editor.path) and not messagebox.askyesno(
+                "Guardar fuera de la raíz",
+                f"{editor.path} está fuera del proyecto.\n\n¿Guardar igualmente?",
+                parent=self.app):
+            return False
+        try:
+            write_text_file(editor.path, editor.get_content())
+        except OSError as exc:
+            messagebox.showerror("Guardar", str(exc), parent=self.app)
+            return False
+        editor.mark_saved()
+        self._sync_tab_title(editor)
+        self.app.status_var.set(f"IDE · guardado {editor.path.name}")
+        return True
+
+    def save_all(self) -> None:
+        for editor in list(self._editors.values()):
+            if editor.dirty:
+                self._save_editor(editor)
+
+    def undo(self) -> None:
+        editor = self.current_editor()
+        if editor is not None:
+            try:
+                editor.text.edit_undo()
+            except tk.TclError:
+                pass
+
+    def redo(self) -> None:
+        editor = self.current_editor()
+        if editor is not None:
+            try:
+                editor.text.edit_redo()
+            except tk.TclError:
+                pass
+
+    def find(self) -> None:
+        editor = self.current_editor()
+        if editor is None:
+            return
+        needle = simpledialog.askstring("Buscar", "Texto:", parent=self.app)
+        if needle and not editor.find(needle):
+            self.app.status_var.set(f"IDE · no se encontró {needle!r}")
+
+    def close_current(self) -> None:
+        editor = self.current_editor()
+        if editor is not None:
+            self._close_editor(editor)
+
+    def _close_editor(self, editor: CodeEditor, force: bool = False) -> bool:
+        if not force and editor.dirty and not messagebox.askyesno(
+                "Cambios sin guardar",
+                f"{editor.path.name} tiene cambios sin guardar.\n\n¿Cerrar sin guardar?",
+                parent=self.app):
+            return False
+        try:
+            self.editor_nb.forget(editor)
+        except tk.TclError:
+            pass
+        self._editors.pop(str(editor.path), None)
+        editor.destroy()
+        return True
+
+    def _hotkey_save(self, _event=None):
+        try:
+            active = self.app.notebook.select()
+        except tk.TclError:
+            return None
+        if active != str(self):
+            return None
+        self.save_current()
+        return "break"
+
+    # -- terminal -----------------------------------------------------------
+    def run_terminal(self) -> None:
+        command = self.cmd_var.get().strip()
+        if not command:
+            messagebox.showinfo("Terminal", "Escribe un comando.", parent=self.app)
+            return
+        if looks_dangerous_command(command) and not messagebox.askyesno(
+                "Comando destructivo",
+                "El comando parece destructivo:\n\n" + command
+                + "\n\n¿Ejecutarlo igualmente?", parent=self.app):
+            return
+        self.terminal.run(command, self.root_path, local_env())
+
+    def run_project(self) -> None:
+        command = project_run_command(self.root_path)
+        if command == "pwd":
+            messagebox.showinfo(
+                "Ejecutar proyecto",
+                "No se detectó un tipo de proyecto. Ajusta el comando a mano.",
+                parent=self.app)
+            return
+        self.cmd_var.set(command)
+        self.run_terminal()
+
+    def stop_terminal(self) -> None:
+        self.terminal.stop()
+
+    # -- IA -----------------------------------------------------------------
+    def sync_models(self, values: list[str]) -> None:
+        models = [value for value in values if ":dgpu" not in value]
+        self._local_models = models or [DEFAULT_MODEL]
+        if self.provider_var.get() == "local":
+            self.ai_model_combo.configure(
+                values=["automático"] + self._local_models)
+
+    def _provider_changed(self, _event=None) -> None:
+        provider = self.provider_var.get()
+        if provider not in IDE_PROVIDERS:
+            provider = "local"
+            self.provider_var.set(provider)
+        self.provider_title_var.set(IDE_PROVIDER_TITLES[provider])
+        if provider == "local":
+            values = ["automático"] + self._local_models
+            self.cloud_warn.set("Local: sin créditos y sin enviar código fuera.")
+        else:
+            suggestions = {
+                "nvidia": ["nvidia/nemotron-3.5-lightning-30b-a3b"],
+                "gemini": ["gemini-4-hydrogen"],
+                "cloud": ["glm-5.3", "kimi-k2.7-code"],
+            }.get(provider, [])
+            values = ["automático"] + suggestions
+            self.cloud_warn.set(
+                f"{IDE_PROVIDER_TITLES[provider]}: el código se enviará a la "
+                "nube y puede consumir créditos. Se pedirá confirmación.")
+        current = self.ai_model_var.get().strip()
+        if current not in values:
+            self.ai_model_var.set("automático")
+        self.ai_model_combo.configure(values=values)
+        self._save_state()
+
+    def ask(self, mode: str = "ask") -> None:
+        provider = self.provider_var.get()
+        editor = self.current_editor()
+        extra = self.ai_prompt.get("1.0", "end-1c").strip()
+        if mode == "ask":
+            if not extra and not (editor and editor.selection()):
+                messagebox.showinfo(
+                    "IA", "Escribe una petición o selecciona código en el editor.",
+                    parent=self.app)
+                return
+            prompt = extra or "Explica esta selección y señala posibles mejoras."
+            if editor:
+                selection = editor.selection()
+                if selection:
+                    prompt += (f"\n\nSelección de {editor.path.name}:\n```\n"
+                               f"{selection}\n```")
+        else:
+            if editor is None:
+                messagebox.showinfo("IA", "Abre un archivo en el editor.",
+                                    parent=self.app)
+                return
+            content = editor.selection() or editor.get_content()
+            if not content.strip():
+                messagebox.showinfo("IA", "El archivo está vacío.",
+                                    parent=self.app)
+                return
+            instructions = {
+                "explain": "Explica en español este archivo ({name}). Señala "
+                           "qué hace, riesgos y mejoras concretas.",
+                "fix": "Revisa y corrige este archivo ({name}). Devuelve primero "
+                       "los problemas y después el código completo corregido.",
+                "tests": "Escribe tests para este archivo ({name}). Devuelve el "
+                         "código de los tests y cómo ejecutarlos.",
+            }
+            prompt = instructions[mode].format(name=editor.path.name)
+            prompt += f"\n\n```\n{content}\n```"
+            if extra:
+                prompt += "\n\nPetición adicional: " + extra
+        if provider != "local" and not messagebox.askyesno(
+                "Consultar a la nube",
+                f"Se enviará el prompt (y el código mostrado) a "
+                f"{IDE_PROVIDER_TITLES[provider]}.\n\n"
+                "Puede consumir créditos. ¿Continuar?", parent=self.app):
+            return
+        try:
+            env = provider_env(provider)
+        except RuntimeError as exc:
+            messagebox.showerror("IA", str(exc), parent=self.app)
+            return
+        model = self.ai_model_var.get().strip()
+        if model == "automático":
+            model = ""
+        argv = build_ide_ai_argv(provider, model, prompt)
+        timeout = 900 if PRECISE_MODE else (600 if provider == "local" else 300)
+        self.last_ai = ""
+        self._save_state()
+        self.app.worker.submit(
+            f"IA {IDE_PROVIDER_TITLES[provider]} · {model or 'automático'}\n"
+            + pretty_command(argv),
+            lambda: run_process_env(argv, env=env, cwd=self.root_path,
+                                    timeout=timeout),
+            self.ai_output, on_success=self._ai_done)
+
+    def _ai_done(self, result) -> None:
+        text = str(result)
+        if text.strip().lower().startswith(("error", "timeout")):
+            self.last_ai = ""
+            return
+        answer = extract_ai_answer(text)
+        self.last_ai = answer if answer.strip() else ""
+
+    def insert_ai(self, replace: bool = False) -> None:
+        editor = self.current_editor()
+        if editor is None:
+            messagebox.showinfo("IA", "Abre un archivo en el editor.",
+                                parent=self.app)
+            return
+        if not self.last_ai.strip():
+            messagebox.showinfo("IA", "Todavía no hay una respuesta para insertar.",
+                                parent=self.app)
+            return
+        if replace:
+            if not editor.selection():
+                messagebox.showinfo("IA", "Selecciona el texto que quieres "
+                                    "reemplazar.", parent=self.app)
+                return
+            if not messagebox.askyesno("Reemplazar selección",
+                                       "¿Sustituir la selección por la respuesta?",
+                                       parent=self.app):
+                return
+            editor.replace_selection(self.last_ai)
+        else:
+            editor.insert_text(self.last_ai)
+        self.app.status_var.set("IDE · respuesta insertada (sin guardar)")
+
+    def clear_ai(self) -> None:
+        self.ai_prompt.delete("1.0", "end")
+        self.ai_output.clear()
+        self.last_ai = ""
+
+    # -- forja de herramientas ---------------------------------------------
+    def forge_tool(self) -> None:
+        description = self.tool_desc_var.get().strip()
+        if not description:
+            messagebox.showinfo("Forja", "Describe la herramienta que necesitas.",
+                                parent=self.app)
+            return
+        self._forge_desc = description
+        prompt = (
+            "Eres un ingeniero de herramientas para un proyecto local. "
+            "Escribe una herramienta en Python 3, autocontenida y sin "
+            "dependencias externas salvo la biblioteca estándar. Debe leer "
+            "argumentos con sys.argv, imprimir resultados claros y salir con "
+            "código 0. Incluye shebang y docstring. Devuelve SOLO el código "
+            "Python, sin explicaciones ni texto fuera del bloque.\n\n"
+            f"Herramienta necesaria: {description}"
+        )
+        self.tool_status.set("Generando propuesta con el modelo local...")
+        self.app.worker.submit(
+            "Forja de herramientas · modelo local\n"
+            + pretty_command(build_ide_ai_argv("local", DEFAULT_MODEL, prompt)),
+            lambda: run_process_env(
+                build_ide_ai_argv("local", DEFAULT_MODEL, prompt),
+                env=local_env(), cwd=self.root_path, timeout=900),
+            self.ai_output, on_success=self._tool_preview)
+
+    def _tool_preview(self, result) -> None:
+        text = str(result)
+        if text.strip().lower().startswith(("error", "timeout")):
+            self.tool_status.set("La generación falló; revisa la salida de IA.")
+            return
+        code = strip_code_fence(extract_ai_answer(text))
+        if not code.strip():
+            self.tool_status.set("El modelo no devolvió código.")
+            return
+        self.tool_status.set("Propuesta lista: revísala antes de guardar.")
+        window = tk.Toplevel(self.app)
+        window.title("Forja de herramientas · revisar y guardar")
+        window.geometry("900x700")
+        window.transient(self.app)
+        window.columnconfigure(0, weight=1)
+        window.rowconfigure(2, weight=1)
+
+        form = ttk.Frame(window, padding=8)
+        form.grid(row=0, column=0, sticky="ew")
+        form.columnconfigure(1, weight=1)
+        ttk.Label(form, text="Nombre:").grid(row=0, column=0, sticky="w")
+        name_var = tk.StringVar(value=safe_slug(self._forge_desc))
+        ttk.Entry(form, textvariable=name_var).grid(row=0, column=1, sticky="ew",
+                                                    padx=4)
+        ttk.Label(form, text="Descripción:").grid(row=1, column=0, sticky="nw",
+                                                  pady=(4, 0))
+        desc_var = tk.StringVar(value=self._forge_desc)
+        ttk.Entry(form, textvariable=desc_var).grid(row=1, column=1, sticky="ew",
+                                                    padx=4, pady=(4, 0))
+        ttk.Label(window, text="Código propuesto (editable):",
+                  foreground="#9fb0bb").grid(row=1, column=0, sticky="w", padx=8)
+        code_box = scrolledtext.ScrolledText(
+            window, wrap="none", font=("DejaVu Sans Mono", 10),
+            bg="#0e1317", fg="#dfe7ec", insertbackground="#dfe7ec",
+            relief="flat", padx=6, pady=4,
+        )
+        code_box.insert("1.0", code)
+        code_box.grid(row=2, column=0, sticky="nsew", padx=8, pady=4)
+
+        bar = ttk.Frame(window, padding=8)
+        bar.grid(row=3, column=0, sticky="ew")
+        ttk.Button(bar, text="Guardar herramienta", command=lambda: self.save_tool(
+            name_var.get(), code_box.get("1.0", "end-1c"), desc_var.get(),
+            window)).pack(side="left")
+        ttk.Button(bar, text="Cancelar", command=window.destroy).pack(
+            side="left", padx=4)
+        ttk.Label(bar, text="No se ejecutará nada automáticamente.",
+                  foreground="#7f8c96").pack(side="right")
+
+    def save_tool(self, name: str, code: str, description: str,
+                  window: tk.Toplevel | None = None) -> None:
+        slug = safe_slug(name or description)
+        tools = ide_tools_dir(self.root_path)
+        path = tools / f"{slug}.py"
+        if path.exists() and not messagebox.askyesno(
+                "Forja", f"Ya existe {path.name}. ¿Sobrescribir?",
+                parent=self.app):
+            return
+        if not messagebox.askyesno(
+                "Guardar herramienta",
+                f"Se guardará en:\n{path}\n\ny se registrará en el manifiesto."
+                "\n\nNo se ejecutará automáticamente. ¿Guardar?",
+                parent=self.app):
+            return
+        if not code.strip():
+            messagebox.showerror("Forja", "El código está vacío.", parent=self.app)
+            return
+        try:
+            tools.mkdir(parents=True, exist_ok=True)
+            write_text_file(path, code if code.endswith("\n") else code + "\n")
+            os.chmod(path, 0o755)
+            items = load_tool_manifest(tools)
+            items = [item for item in items if item.get("name") != slug]
+            items.append({
+                "name": slug,
+                "description": description,
+                "file": path.name,
+                "created": datetime.now().isoformat(timespec="seconds"),
+                "model": DEFAULT_MODEL,
+            })
+            items.sort(key=lambda item: item.get("name", ""))
+            save_tool_manifest(tools, items)
+        except OSError as exc:
+            messagebox.showerror("Forja", str(exc), parent=self.app)
+            return
+        self.tool_status.set(f"Guardada {slug}.py en {tools}")
+        self.refresh_tools()
+        if window is not None:
+            window.destroy()
+        self.open_file(path)
+
+    def refresh_tools(self) -> None:
+        self.tools_tree.delete(*self.tools_tree.get_children())
+        self._tool_files.clear()
+        tools = ide_tools_dir(self.root_path)
+        for item in load_tool_manifest(tools):
+            path = Path(item["file"])
+            if not path.is_absolute():
+                path = tools / path
+            if not path.is_file():
+                continue
+            self._tool_files[str(path)] = str(path)
+            self.tools_tree.insert("", "end", iid=str(path), values=(
+                item["name"], item["description"][:80]))
+
+    def _selected_tool(self) -> Path | None:
+        selection = self.tools_tree.selection()
+        if not selection:
+            messagebox.showinfo("Forja", "Selecciona una herramienta.",
+                                parent=self.app)
+            return None
+        path = Path(selection[0])
+        if not path.is_file():
+            messagebox.showerror("Forja", "El archivo ya no existe.",
+                                 parent=self.app)
+            return None
+        return path
+
+    def view_tool(self) -> None:
+        path = self._selected_tool()
+        if path is not None:
+            self.open_file(path)
+
+    def run_tool(self) -> None:
+        path = self._selected_tool()
+        if path is None:
+            return
+        args = simpledialog.askstring(
+            "Ejecutar herramienta",
+            f"Argumentos para {path.name} (opcional):", parent=self.app)
+        if args is None:
+            return
+        parts = [sys.executable, str(path)] + (
+            shlex.split(args) if args.strip() else [])
+        command = shlex.join(parts)
+        if not messagebox.askyesno(
+                "Ejecutar herramienta",
+                "Se ejecutará:\n\n" + command + "\n\n¿Continuar?",
+                parent=self.app):
+            return
+        self.terminal.run(command, self.root_path, local_env())
+
+    # -- proyectos ----------------------------------------------------------
+    def new_project(self) -> None:
+        parent = filedialog.askdirectory(initialdir=str(self.root_path),
+                                         parent=self.app,
+                                         title="Dónde crear el proyecto")
+        if not parent:
+            return
+        name = simpledialog.askstring("Nuevo proyecto", "Nombre del proyecto:",
+                                      parent=self.app)
+        if not name:
+            return
+        kind = simpledialog.askstring(
+            "Nuevo proyecto",
+            f"Plantilla {IDE_TEMPLATES} (python/node/bash/vacío):",
+            initialvalue="python", parent=self.app)
+        if kind is None:
+            return
+        kind = kind.strip().lower()
+        if kind not in IDE_TEMPLATES and kind not in ("vacio", "empty"):
+            messagebox.showerror("Nuevo proyecto",
+                                 f"Plantilla no válida: {kind}", parent=self.app)
+            return
+        dest = Path(parent) / safe_slug(name)
+        if dest.exists() and dest.is_dir() and any(dest.iterdir()) and not \
+                messagebox.askyesno(
+                    "Nuevo proyecto",
+                    f"{dest} ya tiene archivos. ¿Añadir la plantilla sin "
+                    "sobrescribir?", parent=self.app):
+            return
+        try:
+            written = create_project_files(dest, kind)
+        except OSError as exc:
+            messagebox.showerror("Nuevo proyecto", str(exc), parent=self.app)
+            return
+        self.set_root(dest)
+        messagebox.showinfo(
+            "Nuevo proyecto",
+            f"Creado en {dest}\nArchivos nuevos: {', '.join(written) or 'ninguno'}",
+            parent=self.app)
+
+
 class PromptsTab(BaseTab):
     def __init__(self, app):
         super().__init__(app, "Prompts")
@@ -1777,6 +3265,7 @@ class KitGUI(tk.Tk):
         self.resumen_tab = ResumenTab(self)
         self.modelos_tab = ModelosTab(self)
         self.chat_tab = ChatTab(self)
+        self.ide_tab = IdeTab(self)
         self.rag_tab = RAGTab(self)
         self.acciones_tab = AccionesTab(self)
         self.agente_tab = AgenteTab(self)
@@ -1822,6 +3311,8 @@ class KitGUI(tk.Tk):
             combo.configure(values=agent_values)
             if current not in agent_values:
                 combo.set(REASONING_MODEL)
+        if hasattr(self, "ide_tab"):
+            self.ide_tab.sync_models(values)
 
     def refresh_all(self) -> None:
         if self.worker.busy:
@@ -1852,6 +3343,14 @@ class KitGUI(tk.Tk):
 
 def main() -> None:
     app = KitGUI()
+    args = sys.argv[1:]
+    if "--ide" in args:
+        app.notebook.select(app.ide_tab)
+    if "--project" in args:
+        index = args.index("--project")
+        if index + 1 < len(args):
+            app.ide_tab.set_root(args[index + 1])
+            app.notebook.select(app.ide_tab)
     app.mainloop()
 
 

@@ -139,23 +139,34 @@ ochat --auto-session                          # guarda con nombre automático
 oprompt use resumen "texto a resumir"         # plantilla reutilizable
 ocli bench --history                          # historial de rendimiento
 ogui                                          # ventana local: ver, ejecutar y chatear
+ogui --ide                                    # abre la pestaña IDE directamente
+oide                                          # alias de ogui --ide
+ogui --project /ruta --ide                    # abre un proyecto concreto en el IDE
 ```
 
-`ogui` abre **doce pestañas**: Resumen, Modelos, Chat, RAG, Acciones, **Agente**,
-**Prompts**, **Bench**, Sesiones, Flujos, Comandos y Registro. Fuerza
-`OLLAMA_KIT_LOCAL=1` y `OLLAMA_KIT_TASK_MODE=1`, elimina variables de nube/API
-key, pide confirmación para acciones que escriben o descargan modelos y no lanza
-ninguna inferencia al abrirse. El chat usa `chat --no-stream` en un hilo para no
-congelar la interfaz.
+`ogui` abre **trece pestañas**: Resumen, Modelos, Chat, **IDE**, RAG, Acciones,
+**Agente**, **Prompts**, **Bench**, Sesiones, Flujos, Comandos y Registro.
+Fuerza `OLLAMA_KIT_LOCAL=1` y `OLLAMA_KIT_TASK_MODE=1`, elimina variables de
+nube/API key, pide confirmación para acciones que escriben o descargan modelos y
+no lanza ninguna inferencia al abrirse. El chat usa `chat --no-stream` en un
+hilo para no congelar la interfaz.
 
-Las pestañas nuevas cubren el perfil de tareas: **Agente** ejecuta `agent
+La pestaña **IDE** integra explorador, editor con pestañas y números de línea,
+terminal con salida en vivo y parada, panel de IA con proveedores `local`,
+`nvidia`, `gemini` y `cloud`, forja de herramientas y creación de proyectos
+(`python`, `node`, `bash`, `vacío`). La nube solo se usa tras confirmación
+explícita; la forja nunca guarda ni ejecuta nada sin revisar el código y
+confirmar. El estado vive en `~/.ollama-ide.json` y las herramientas por
+proyecto en `<proyecto>/.oide/tools`. Detalles en la sección 20 del manual.
+
+Las pestañas de tareas cubren el perfil corto: **Agente** ejecuta `agent
 --prompt` (una sola petición, sin REPL, sin `--yes` ni `--allow-dangerous`) y
 muestra `RAZONAMIENTO AGENTE:`; **Prompts** gestiona la biblioteca de plantillas;
 **Bench** mide modelos locales y dibuja barras de tok/s con el historial.
 Toda respuesta de la CLI incluye un bloque `RAZONAMIENTO:`; si el modelo no puede
 pensar, se indica `(el modelo no devolvió texto de razonamiento)`. La casilla
 global **Máxima precisión** exporta `OLLAMA_KIT_PRECISE=1` a todos los subprocess
-y cambia el estado a «perfil preciso»; afecta a las doce pestañas.
+y cambia el estado a «perfil preciso»; afecta a las trece pestañas.
 
 RAG indexa archivos con `qwen:gpu` y pregunta con `gemma3:gpu` (usa
 `--reasoning` para sintetizar con `nemotron3:gpu`). Acciones simula con `act
@@ -253,8 +264,9 @@ muestra. Sigue usándose `format` + JSON Schema, no tool calling.
 
 Las pruebas viven en [`tests/`](tests/) y no hacen inferencias: simulan la API,
 los subprocess y los widgets de Tkinter. Cubren agente, flujos, modo gratuito,
-GUI (12 pestañas), proveedores, defaults, perfil de tareas y perfil de precisión
-(incluido el presupuesto anti-truncado de RAG), GUI y reintento de JSON Schema.
+GUI (13 pestañas) e IDE, proveedores, defaults, perfil de tareas y perfil de
+precisión (incluido el presupuesto anti-truncado de RAG), GUI y reintento de JSON
+Schema.
 
 ```bash
 for f in /ia-local/project/ollama-local-kit/tests/test-*.py; do python3 "$f"; done

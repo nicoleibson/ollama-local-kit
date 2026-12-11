@@ -1,5 +1,29 @@
 # Changelog
 
+## 2026-12-11 (cuadragésima tercera tanda)
+
+- **Pestaña IDE en `ogui`:** nuevo `IdeTab` con explorador perezoso, editor con
+  pestañas y números de línea (`CodeEditor`), terminal integrada con salida en
+  vivo y parada (`TerminalPanel`), panel de IA local/nube y forja de
+  herramientas. Se abre con `ogui --ide` o `oide`; `ogui --project RUTA --ide`
+  carga un proyecto concreto.
+- **Proveedores del IDE:** `local` por defecto (sin créditos) y `nvidia`,
+  `gemini` y `cloud` solo tras confirmación explícita. Las claves se leen de
+  `~/.nvidia-api-key`, `~/.gemini-api-key` y `~/.ollama-cloud-key` y únicamente
+  se exportan al subprocess de esa consulta.
+- **Forja y proyectos:** la IA propone herramientas Python autocontenidas; se
+  revisan, se confirman y se guardan en `<proyecto>/.oide/tools` con
+  `manifest.json` (ruta configurable con `OLLAMA_IDE_TOOLS`). Nunca se ejecutan
+  automáticamente. Plantillas `python`, `node`, `bash` y `vacío` sin
+  sobrescribir archivos. Estado en `~/.ollama-ide.json` (sin claves).
+- **Seguridad:** límite de 2 MB por archivo, escritura atómica, confirmación
+  para borrar, guardar fuera de la raíz y comandos destructivos. El IDE arranca
+  con `OLLAMA_KIT_LOCAL=1` y sin tags `:dgpu`.
+- **Pruebas:** nuevo `tests/test-ide.py` (sin interfaz); `tests/test-gui.py`
+  pasa a 13 pestañas y ejercita abrir/editar/guardar, IA local, terminal y
+  forja. 13/13 pruebas y `SELFTEST OK`. Documentado en la sección 20 del manual
+  y en el README.
+
 ## 2026-11-25 (cuadragésima segunda tanda)
 
 - **Mudanza a la partición `/`:** los GGUF pasan de

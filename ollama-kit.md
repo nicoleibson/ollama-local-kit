@@ -1302,6 +1302,8 @@ chatear** en modo local.
 
 ```bash
 ogui
+ogui --ide                                  # abre directamente la pestaña IDE
+ogui --project /ruta/del/proyecto --ide     # abre el IDE en esa carpeta
 ```
 
 También hay lanzador de escritorio: `~/.local/share/applications/ollama-kit.desktop`
@@ -1315,6 +1317,7 @@ Pestañas:
 | Resumen | `status`, `doctor`, `config`, `rag list` e historial de `bench` |
 | Modelos | inventario, detalle (`show`), modelos cargados y descarga con confirmación |
 | Chat | selector de modelo local, sesión opcional, `system`, `stats` y `chat --no-stream` en hilo |
+| **IDE** | explorador, editor con pestañas, terminal, IA local/nube y forja de herramientas (sección 20) |
 | RAG | añadir archivos/carpetas, indexar con `qwen:gpu`, preguntar con `orag ask` (gemma3:gpu o respaldo) y limpiar el índice |
 | Acciones | subpestañas Act, Run y Code: simular, ejecutar solo entradas permitidas y preparar prompts |
 | Agente | `agent --prompt` para una sola tarea: modelo, pasos, raíz y sesión opcional; razonamiento de la decisión visible |
@@ -1332,7 +1335,7 @@ Seguridad de la ventana:
   `NVIDIA_API_KEY`, `GEMINI_API_KEY`, `OLLAMA_KIT_PROVIDER` y
   `OLLAMA_KIT_PRECISE`. Aunque haya keys guardadas, la GUI no las exporta.
 - La casilla global **Máxima precisión** fija `OLLAMA_KIT_PRECISE=1` para todos
-  los subprocess; alcanza a las doce pestañas sin tocar cada comando. La
+  los subprocess; alcanza a las trece pestañas sin tocar cada comando. La
   cabecera y el estado muestran «perfil preciso» o «perfil tareas». No relaja la
   lista blanca ni las confirmaciones. Con perfil preciso el timeout de los
   subprocess de la GUI sube de 300 a 900 s (`gui_timeout()`), para que no corte
@@ -1481,7 +1484,8 @@ variables de entorno aisladas.
 | `test-agent.py` | herramientas del agente, confirmaciones y `/undo` |
 | `test-flow.py` | `map`/`slide`/`classify`/`ask`, JSON Schema y reanudación |
 | `test-free.py` | `ofree` ignora keys y traduce modelos cloud |
-| `test-gui.py` | entorno local, argv, parseo y 12 pestañas de Tkinter |
+| `test-gui.py` | entorno local, argv, parseo, 13 pestañas de Tkinter e IDE |
+| `test-ide.py` | proyectos, plantillas, seguridad, archivos, proveedores y manifiesto del IDE |
 | `test-ninth.py` | proveedores local/cloud/NVIDIA/Gemini y normalización de API |
 | `test-nvidia-default.py` | defaults por proveedor y `--reasoning` |
 | `test-session.py` | sesiones persistentes y comandos de reanudación |
@@ -1502,7 +1506,8 @@ archivos al directorio de scripts. La revisión visual de `ogui` no pudo hacerse
 en este entorno porque las tres vías de captura disponibles (`import`,
 `ffmpeg x11grab` y `PIL.ImageGrab`) devolvieron una imagen negra; la comprobación
 se hizo por introspección de Tkinter: 12 pestañas, geometría y widgets presentes,
-sin excepciones.
+sin excepciones. La pestaña IDE se añadió después y elevó el total a 13, también
+verificada por introspección en `tests/test-gui.py`.
 
 ## 19. Codex con modelos locales (`ocodex`)
 
@@ -1557,3 +1562,87 @@ Codex y pide confirmación según su configuración.
 **Alternativa descartada:** `qwen35:codex` con `num_ctx=65536` se probó en iGPU
 (`Not enough memory for command submission`) y en CPU (no terminó en 9 minutos).
 No se conserva el tag; `nemotron3:codex` es la única opción soportada.
+
+---
+
+## 20. IDE integrado (`ogui --ide`)
+
+La pestaña **IDE** convierte `ogui` en un entorno de trabajo para crear y
+ejecutar proyectos con ayuda de las IA locales y, solo si se confirma, de la
+nube. Es la misma ventana Tkinter: no hay servidor, no se abre navegador y no se
+añaden dependencias.
+
+```bash
+ogui --ide                                  # abre directamente la pestaña IDE
+ogui --project /ruta/del/proyecto --ide     # abre el IDE en esa carpeta
+oide                                        # alias de ogui --ide
+```
+
+### Distribución de la pestaña
+
+| Zona | Qué permite |
+|---|---|
+| Cabecera | ruta del proyecto, `Abrir`, `Nuevo`, `Refrescar`, tipo detectado y proyectos recientes |
+| Archivos | árbol perezoso del proyecto; abrir, crear archivo/carpeta y borrar con confirmación |
+| Editor | pestañas con números de línea, deshacer/rehacer, buscar, guardar (`Ctrl+S`) y cerrar |
+| Terminal | comando editable, `Ejecutar`, `Proyecto`, `Detener` y `Limpiar`, con salida en vivo |
+| IA local + nube | proveedor, modelo, petición y botones `Preguntar`/`Explicar`/`Corregir`/`Tests`; insertar o reemplazar en el editor |
+| Forja de herramientas | describe una herramienta, la IA propone el código, se revisa y solo se guarda tras confirmar |
+
+El tipo de proyecto se deduce de `package.json`, `pyproject.toml`,
+`requirements.txt`, archivos `*.py`, `tests/`, `main.sh`, `*.sh` o `Makefile`.
+El botón **Proyecto** usa un comando predecible (`npm start`, `python3 main.py`,
+`python3 -m unittest discover -v`, `bash main.sh`, `make`…) y nunca ejecuta algo
+generado sin que se vea antes en la terminal.
+
+### Seguridad
+
+- El IDE arranca en modo local: `OLLAMA_KIT_LOCAL=1`, `OLLAMA_KIT_TASK_MODE=1` y
+  sin claves de nube. Los tags `:dgpu` no se ofrecen en el panel.
+- La nube es opcional y exige confirmación explícita cada vez: el aviso recuerda
+  que el código se enviará fuera y puede consumir créditos. Las claves se leen de
+  `~/.nvidia-api-key`, `~/.gemini-api-key` o `~/.ollama-cloud-key` y solo se
+  exportan al subprocess de esa consulta.
+- Guardar fuera de la raíz del proyecto, borrar archivos/carpetas y ejecutar
+  comandos que parecen destructivos (`sudo`, `rm -rf`, `git reset --hard`,
+  `curl | sh`…) piden confirmación con el comando o la ruta exactos.
+- El editor rechaza archivos de más de **2 MB** y escribe de forma atómica
+  (`.oide-tmp` + `os.replace`), conservando los permisos del archivo original.
+- La forja nunca guarda ni ejecuta nada automáticamente: primero muestra el
+  código propuesto en una ventana editable, luego pide confirmación para
+  guardarlo y, si se ejecuta, lo hace en la terminal con confirmación aparte.
+
+### Proveedores y tiempos
+
+| Proveedor | Uso | Timeout |
+|---|---|---|
+| `local` | por defecto; no envía código fuera ni consume créditos | 600 s (900 s en perfil preciso) |
+| `nvidia` | NVIDIA NIM tras confirmación | 300 s |
+| `gemini` | Google Gemini tras confirmación | 300 s |
+| `cloud` | Ollama Cloud tras confirmación | 300 s |
+
+El panel local ofrece el inventario de `ocli list` (sin `:dgpu`) más
+`automático`. La forja usa siempre el modelo local `gemma3:gpu` con 900 s.
+
+### Estado, herramientas y proyectos
+
+- El estado vive en `~/.ollama-ide.json`: raíz, hasta 8 proyectos recientes,
+  proveedor y modelo. Nunca guarda claves.
+- Las herramientas generadas se guardan por proyecto en `<proyecto>/.oide/tools`
+  con un `manifest.json` (nombre, descripción, archivo, fecha y modelo). La
+  variable `OLLAMA_IDE_TOOLS` permite cambiar esa ruta.
+- **Nuevo** crea proyectos desde plantillas `python`, `node`, `bash` o `vacío`
+  sin sobrescribir archivos existentes; `python` deja `main.py`,
+  `requirements.txt` y `.gitignore`, `node` deja `package.json`, `index.js` y
+  `.gitignore`, y `bash` deja `main.sh` ejecutable.
+
+### Pruebas
+
+`tests/test-ide.py` cubre sin interfaz la detección de proyectos, los comandos
+de ejecución, las plantillas, la lista de comandos destructivos, la extracción
+de código/respuesta, el límite y la escritura atómica, los entornos de
+proveedor (local sin claves y nube con la clave del archivo) y el manifiesto de
+herramientas. `tests/test-gui.py` instancia Tkinter, comprueba las **13
+pestañas** y ejercita el IDE: abrir, editar, guardar, preguntar a la IA local,
+insertar la respuesta, ejecutar en la terminal y guardar una herramienta de la
+forja. Ambas forman parte de `selftest.sh`.

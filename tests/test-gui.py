@@ -116,7 +116,7 @@ assert mod.parse_act_choice("sin comando") == ""
 print("ARGV CHAT/FLUJO/RAG/ACCIONES/AGENTE/PROMPTS: OK")
 
 # 6. Instanciación real de Tkinter y simulación de acciones.
-calls = {"cli": [], "run": []}
+calls = {"cli": [], "run": [], "env": []}
 
 def fake_cli(args, timeout=180):
     args = list(args)
@@ -137,6 +137,13 @@ def fake_run(argv=None, command=None, timeout=180):
     if argv and "act" in argv and "--dry-run" in argv:
         return "modelo: gemma3:gpu | comando: date -> date (4 tokens)\n(dry-run)\n"
     return "SALIDA SIMULADA LOCAL\n"
+
+def fake_run_env(argv=None, command=None, env=None, cwd=None, timeout=300):
+    calls["env"].append({"argv": list(argv) if argv else None,
+                         "command": command, "env": env, "cwd": str(cwd),
+                         "timeout": timeout})
+    return ("RAZONAMIENTO:\ntraza simulada\n\nRESPUESTA:\n"
+            "respuesta simulada del IDE\n")
 
 def pump(app, seconds=0.7):
     end = time.time() + seconds
@@ -173,6 +180,8 @@ fake_bench = [
 
 with patch.object(mod, "cli_text", fake_cli), \
      patch.object(mod, "run_process_text", fake_run), \
+     patch.object(mod, "run_process_env", fake_run_env), \
+     patch.object(mod, "save_ide_state", lambda state: None), \
      patch.object(mod, "session_rows", fake_session_rows), \
      patch.object(mod, "flow_rows", fake_flow_rows), \
      patch.object(mod, "load_prompts", lambda: fake_prompts), \
@@ -184,8 +193,11 @@ with patch.object(mod, "cli_text", fake_cli), \
     app.withdraw()
     pump(app, 2.0)
 
-    assert len(app.notebook.tabs()) == 12, len(app.notebook.tabs())
+    assert len(app.notebook.tabs()) == 13, len(app.notebook.tabs())
     assert len(app.acciones_tab.inner.tabs()) == 3
+    assert app.ide_tab.provider_var.get() == "local"
+    assert app.ide_tab.root_path.is_dir()
+    assert "gemma3:gpu" in list(app.ide_tab.ai_model_combo.cget("values"))
     assert len(app.prompts_tab.tree.get_children()) == 2
     assert len(app.bench_tab.tree.get_children()) == 2
     assert app.model_names == ["gemma3:gpu", "nemotron3:gpu", "qwen:gpu"], app.model_names
@@ -208,6 +220,46 @@ with patch.object(mod, "cli_text", fake_cli), \
     pump(app)
     assert any(c["argv"] and "chat" in c["argv"] and "--no-stream" in c["argv"]
                and c["argv"][-1] == "hola gui" for c in calls["run"]), calls["run"]
+
+    # IDE: abrir, editar, guardar y consultar a la IA local sin salir de casa.
+    with tempfile.TemporaryDirectory() as tmpdir:
+        project = Path(tmpdir)
+        sample = project / "muestra.py"
+        sample.write_text("print('hola')\n", encoding="utf-8")
+        app.ide_tab.set_root(project)
+        app.ide_tab.open_file(sample)
+        pump(app, 0.2)
+        editor = app.ide_tab.current_editor()
+        assert editor is not None and editor.get_content() == "print('hola')\n"
+        editor.text.insert("end", "# cambio\n")
+        app.ide_tab.save_current()
+        pump(app, 0.2)
+        assert "# cambio" in sample.read_text(encoding="utf-8")
+        assert editor.dirty is False
+
+        app.ide_tab.ai_prompt.insert("1.0", "explica el proyecto")
+        app.ide_tab.ask("ask")
+        pump(app)
+        ide_call = calls["env"][-1]
+        assert ide_call["argv"] and "chat" in ide_call["argv"]
+        assert "--no-stream" in ide_call["argv"]
+        assert ide_call["env"]["OLLAMA_KIT_LOCAL"] == "1"
+        assert ide_call["cwd"] == str(project.resolve()), ide_call
+        assert "respuesta simulada del IDE" in app.ide_tab.last_ai
+        app.ide_tab.insert_ai()
+        pump(app, 0.2)
+        assert "respuesta simulada del IDE" in editor.get_content()
+
+        # Terminal integrada: salida en vivo y forja de una herramienta sin IA.
+        app.ide_tab.terminal.run("printf 'hola-terminal\\n'", project,
+                                 mod.local_env())
+        pump(app, 2.0)
+        assert "hola-terminal" in app.ide_tab.terminal.text.get("1.0", "end")
+        app.ide_tab.save_tool("demo", "print('demo')\n", "demostración", None)
+        pump(app, 0.2)
+        tool = project / ".oide" / "tools" / "demo.py"
+        assert tool.is_file() and "print('demo')" in tool.read_text()
+        assert len(app.ide_tab.tools_tree.get_children()) == 1
 
     # RAG: pregunta local sin inferencia real.
     app.rag_tab.question_var.set("qué dice el manual")

@@ -13,6 +13,7 @@ alias odebug='/ia-local/project/ollama-local-kit/ollama-cli.py debug'
 alias oagent='/ia-local/project/ollama-local-kit/ollama-cli.py agent'
 alias oflow='/ia-local/project/ollama-local-kit/ollama-cli.py flow'
 alias ogui='/ia-local/project/ollama-local-kit/ollama-kit-gui.py'
+alias oide='/ia-local/project/ollama-local-kit/ollama-kit-gui.py --ide'
 alias ocodex='/ia-local/project/ollama-local-kit/ollama-scripts/codex-local.sh'
 ofree() {
     OLLAMA_KIT_LOCAL=1 \
